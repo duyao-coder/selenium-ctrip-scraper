@@ -66,6 +66,12 @@ EDGE_OPTIONS_ARGS = [
 ]
 
 # ============================================================================
+# Edge浏览器驱动本地回退路径配置
+# ============================================================================
+# 当 webdriver-manager 因网络问题无法自动下载时，使用此本地路径
+EDGE_DRIVER_FALLBACK_PATH = r"D:\webdriver\edgedriver_win64 (1)\msedgedriver.exe"
+
+# ============================================================================
 # 反爬与延迟配置
 # ============================================================================
 # 图片下载间隔随机范围（秒），降低并发、避免IP被封
@@ -106,42 +112,43 @@ SELECTORS = {
     ],
     "target_category": "[class*='ct-review-evaluation-mai']",
     "photo_item": ".ct-review-photo-item",
-    # 评论字段解析（按优先级列出多套备选选择器）
+    # 评论字段解析（基于实际页面结构，按优先级列出备选选择器）
     "review_user_name": [
+        ".ct-review-person-name",
+        "[data-testid*='user_info_name']",
         ".user-name",
         ".name",
-        "[class*='user'] [class*='name']",
-        "[class*='author']",
     ],
     "review_rating": [
+        ".ct-review-top-score-main .ct-review-text-1",
+        "[data-testid*='score_box'] .ct-review-text-1",
+        ".ct-review-top-score",
         "[class*='star']",
-        ".score",
-        ".rating",
-        "[class*='rate']",
     ],
     "review_content": [
+        ".ct-review-evaluation-detail",
+        "[data-testid*='main_content_text']",
         ".review-content",
         ".comment",
-        ".text",
         "[class*='content']",
-        "[class*='comment']",
     ],
     "review_time": [
-        ".time",
-        ".date",
+        ".ct-review-top-score-extra .ct-review-text-4",
+        "[data-testid*='ipAttributionName']",
+        ".ct-review-text-4",
         "[class*='time']",
         "[class*='date']",
     ],
     "review_useful_count": [
+        ".ct-review-helpful-text",
+        "[data-testid*='zan_num']",
         ".useful",
         ".like",
-        "[class*='useful']",
-        "[class*='like']",
     ],
     "review_photo_img": [
         ".ct-review-photo-item img",
+        "[data-testid*='attach_img'] img",
         "[class*='photo'] img",
-        "[class*='img'] img",
     ],
 }
 
@@ -225,43 +232,43 @@ def find_element_text_by_priority(parent, selectors: list) -> str:
     return ""
 
 
-def extract_rating_from_element(elem) -> int:
+def extract_rating_from_element(elem) -> float:
     """
     从评分元素中提取评分数值
 
-    支持从 class 名（如 star5、score-4.5）或文本内容中提取。
+    支持从文本内容（如 "4.3"、"5分"）或 class 名（如 star5）中提取。
+    携程页面评分通常是文本形式的数字（如 4.3/5）。
 
     Args:
         elem: Selenium 元素对象
 
     Returns:
-        int: 评分数值（1-5），无法解析则返回 0
+        float: 评分数值（0-5），无法解析则返回 0.0
     """
     if elem is None:
-        return 0
+        return 0.0
+    
+    # 优先从文本内容提取（如 "4.3"、"4.3/5"、"5分"）
+    text = elem.text.strip()
+    if text:
+        match = re.search(r'(\d+(?:\.\d+)?)', text)
+        if match:
+            try:
+                val = float(match.group(1))
+                return val if 0 <= val <= 5 else 0.0
+            except ValueError:
+                pass
     
     # 尝试从 class 名提取（如 "star5"、"star-5"）
     class_attr = elem.get_attribute("class") or ""
     for part in class_attr.replace("-", "").replace("_", "").split():
         if part.startswith("star") and len(part) > 4:
             try:
-                return int(part[4])
+                return float(part[4:])
             except ValueError:
                 pass
     
-    # 尝试从文本提取（如 "5分"、"4.5"）
-    text = elem.text.strip()
-    if text:
-        import re
-        match = re.search(r'(\d+(?:\.\d+)?)', text)
-        if match:
-            try:
-                val = float(match.group(1))
-                return int(val) if 1 <= val <= 5 else 0
-            except ValueError:
-                pass
-    
-    return 0
+    return 0.0
 
 
 def parse_review_item(review_elem, index: int) -> dict:
@@ -392,7 +399,17 @@ def init_driver():
     options.add_experimental_option("useAutomationExtension", False)
 
     # 使用 webdriver-manager 自动下载并匹配驱动版本
-    service = EdgeService(EdgeChromiumDriverManager().install())
+    # 若网络不可用，回退到本地驱动路径
+    try:
+        service = EdgeService(EdgeChromiumDriverManager().install())
+    except Exception as e:
+        logger.warning("webdriver-manager 自动下载失败: {}，尝试使用本地驱动...", e)
+        if os.path.exists(EDGE_DRIVER_FALLBACK_PATH):
+            service = EdgeService(executable_path=EDGE_DRIVER_FALLBACK_PATH)
+        else:
+            logger.error("本地驱动路径不存在: {}", EDGE_DRIVER_FALLBACK_PATH)
+            raise
+    
     driver = webdriver.Edge(service=service, options=options)
 
     # 隐藏 navigator.webdriver 属性
@@ -400,16 +417,19 @@ def init_driver():
         "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
     })
 
-    # 使用 selenium-stealth 进行深度指纹伪装
-    stealth(
-        driver,
-        languages=["zh-CN", "zh"],
-        vendor="Google Inc.",
-        platform="Win32",
-        webgl_vendor="Intel Inc.",
-        renderer="Intel Iris OpenGL Engine",
-        fix_hairline=True,
-    )
+    # 使用 selenium-stealth 进行深度指纹伪装（仅 Chrome 支持，Edge 会跳过）
+    try:
+        stealth(
+            driver,
+            languages=["zh-CN", "zh"],
+            vendor="Google Inc.",
+            platform="Win32",
+            webgl_vendor="Intel Inc.",
+            renderer="Intel Iris OpenGL Engine",
+            fix_hairline=True,
+        )
+    except ValueError as e:
+        logger.warning("selenium-stealth 不支持当前浏览器: {}，跳过深度伪装", e)
 
     return driver
 

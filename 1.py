@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 import time
 import random
 import hashlib
@@ -48,7 +49,9 @@ TARGET_URL = (
 # 输出配置
 # ============================================================================
 OUTPUT_DIR = "images"
+REVIEWS_OUTPUT_FILE = "reviews.json"
 TARGET_REVIEW_INDEX = 9  # 第10个评论项，索引从0开始
+MAX_REVIEWS_TO_SCRAPE = 10  # 爬取评论数量上限
 
 # ============================================================================
 # 浏览器启动参数配置
@@ -103,6 +106,43 @@ SELECTORS = {
     ],
     "target_category": "[class*='ct-review-evaluation-mai']",
     "photo_item": ".ct-review-photo-item",
+    # 评论字段解析（按优先级列出多套备选选择器）
+    "review_user_name": [
+        ".user-name",
+        ".name",
+        "[class*='user'] [class*='name']",
+        "[class*='author']",
+    ],
+    "review_rating": [
+        "[class*='star']",
+        ".score",
+        ".rating",
+        "[class*='rate']",
+    ],
+    "review_content": [
+        ".review-content",
+        ".comment",
+        ".text",
+        "[class*='content']",
+        "[class*='comment']",
+    ],
+    "review_time": [
+        ".time",
+        ".date",
+        "[class*='time']",
+        "[class*='date']",
+    ],
+    "review_useful_count": [
+        ".useful",
+        ".like",
+        "[class*='useful']",
+        "[class*='like']",
+    ],
+    "review_photo_img": [
+        ".ct-review-photo-item img",
+        "[class*='photo'] img",
+        "[class*='img'] img",
+    ],
 }
 
 
@@ -157,6 +197,175 @@ def is_valid_image(filepath: str) -> bool:
                 return True
         return False
     except Exception:
+        return False
+
+
+# ============================================================================
+# 评论解析相关函数
+# ============================================================================
+def find_element_text_by_priority(parent, selectors: list) -> str:
+    """
+    按优先级尝试多个选择器，获取首个匹配元素的文本内容
+
+    Args:
+        parent: Selenium 元素对象
+        selectors (list): CSS 选择器列表（按优先级排序）
+
+    Returns:
+        str: 匹配到的文本内容，未找到则返回空字符串
+    """
+    for selector in selectors:
+        try:
+            elem = parent.find_element(By.CSS_SELECTOR, selector)
+            text = elem.text.strip()
+            if text:
+                return text
+        except NoSuchElementException:
+            continue
+    return ""
+
+
+def extract_rating_from_element(elem) -> int:
+    """
+    从评分元素中提取评分数值
+
+    支持从 class 名（如 star5、score-4.5）或文本内容中提取。
+
+    Args:
+        elem: Selenium 元素对象
+
+    Returns:
+        int: 评分数值（1-5），无法解析则返回 0
+    """
+    if elem is None:
+        return 0
+    
+    # 尝试从 class 名提取（如 "star5"、"star-5"）
+    class_attr = elem.get_attribute("class") or ""
+    for part in class_attr.replace("-", "").replace("_", "").split():
+        if part.startswith("star") and len(part) > 4:
+            try:
+                return int(part[4])
+            except ValueError:
+                pass
+    
+    # 尝试从文本提取（如 "5分"、"4.5"）
+    text = elem.text.strip()
+    if text:
+        import re
+        match = re.search(r'(\d+(?:\.\d+)?)', text)
+        if match:
+            try:
+                val = float(match.group(1))
+                return int(val) if 1 <= val <= 5 else 0
+            except ValueError:
+                pass
+    
+    return 0
+
+
+def parse_review_item(review_elem, index: int) -> dict:
+    """
+    解析单条评论元素，提取所有目标字段
+
+    Args:
+        review_elem: 单条评论的 Selenium 元素对象
+        index (int): 评论序号（从 1 开始）
+
+    Returns:
+        dict: 包含评论各字段的字典
+    """
+    review_data = {
+        "index": index,
+        "user_name": "",
+        "rating": 0,
+        "content": "",
+        "publish_time": "",
+        "useful_count": 0,
+        "image_urls": [],
+    }
+
+    # 1. 用户名
+    review_data["user_name"] = find_element_text_by_priority(
+        review_elem, SELECTORS["review_user_name"]
+    )
+
+    # 2. 评分（需单独提取数值）
+    rating_elem = None
+    for selector in SELECTORS["review_rating"]:
+        try:
+            rating_elem = review_elem.find_element(By.CSS_SELECTOR, selector)
+            break
+        except NoSuchElementException:
+            continue
+    review_data["rating"] = extract_rating_from_element(rating_elem)
+
+    # 3. 评论内容
+    review_data["content"] = find_element_text_by_priority(
+        review_elem, SELECTORS["review_content"]
+    )
+
+    # 4. 评论时间
+    review_data["publish_time"] = find_element_text_by_priority(
+        review_elem, SELECTORS["review_time"]
+    )
+
+    # 5. 点赞/有用数（尝试提取数字）
+    useful_text = find_element_text_by_priority(
+        review_elem, SELECTORS["review_useful_count"]
+    )
+    if useful_text:
+        import re
+        match = re.search(r'(\d+)', useful_text)
+        if match:
+            review_data["useful_count"] = int(match.group(1))
+
+    # 6. 图片链接列表
+    image_urls = []
+    for selector in SELECTORS["review_photo_img"]:
+        try:
+            img_elems = review_elem.find_elements(By.CSS_SELECTOR, selector)
+            for img in img_elems:
+                src = img.get_attribute("src") or img.get_attribute("data-src")
+                if src and src not in image_urls:
+                    image_urls.append(src)
+            if image_urls:
+                break
+        except Exception:
+            continue
+    review_data["image_urls"] = image_urls
+
+    return review_data
+
+
+def save_reviews_to_json(reviews: list, filepath: str) -> bool:
+    """
+    将评论数据保存为 JSON 文件
+
+    Args:
+        reviews (list): 评论字典列表
+        filepath (str): 输出文件路径
+
+    Returns:
+        bool: 保存是否成功
+    """
+    import json
+    
+    try:
+        output_data = {
+            "source_url": TARGET_URL,
+            "scraped_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "total_count": len(reviews),
+            "reviews": reviews,
+        }
+        
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(output_data, f, ensure_ascii=False, indent=2)
+        
+        logger.success("评论数据已保存到: {}", filepath)
+        return True
+    except Exception as e:
+        logger.error("保存 JSON 文件失败: {}", e)
         return False
 
 
@@ -391,7 +600,8 @@ def batch_download_images(image_urls: list, output_dir: str) -> tuple:
 # ============================================================================
 def main():
     """
-    主函数：抓取携程详情页第10条评论下指定类别的所有图片
+    主函数：抓取携程详情页评论数据（前10条）并保存为JSON，
+            同时支持下载第10条评论下指定类别的图片
     """
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     os.makedirs("logs", exist_ok=True)
@@ -402,61 +612,108 @@ def main():
         logger.info("正在打开目标页面: {}", TARGET_URL)
         driver.get(TARGET_URL)
 
-        # 等待评论加载（至少加载到第10条）
+        # ============================================================================
+        # 阶段一：加载评论区（至少加载前10条）
+        # ============================================================================
         logger.info("正在等待评论区加载...")
-        review_items = ensure_reviews_loaded(driver, TARGET_REVIEW_INDEX + 1)
+        review_items = ensure_reviews_loaded(driver, MAX_REVIEWS_TO_SCRAPE)
         logger.info("评论加载完成，共找到 {} 条评论", len(review_items))
 
-        target_item = review_items[TARGET_REVIEW_INDEX]
+        # ============================================================================
+        # 阶段二：解析前10条评论数据
+        # ============================================================================
+        reviews_data = []
+        scrape_limit = min(MAX_REVIEWS_TO_SCRAPE, len(review_items))
+        
+        logger.info("开始解析前 {} 条评论数据...", scrape_limit)
+        
+        for idx in range(scrape_limit):
+            item = review_items[idx]
+            
+            # 滚动到当前评论项，确保其内部元素已渲染
+            driver.execute_script(
+                "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
+                item
+            )
+            time.sleep(0.5)
+            
+            review_info = parse_review_item(item, index=idx + 1)
+            reviews_data.append(review_info)
+            
+            logger.info(
+                "[评论 {}/{}] {} | 评分:{} | 图片:{} | 内容:{}...",
+                idx + 1,
+                scrape_limit,
+                review_info["user_name"] or "未知用户",
+                review_info["rating"] or "无",
+                len(review_info["image_urls"]),
+                review_info["content"][:30] if review_info["content"] else ""
+            )
 
-        # 滚动到目标评论项，确保其内部元素已渲染
-        driver.execute_script(
-            "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
-            target_item
-        )
-        time.sleep(1)
+        # 保存评论数据为 JSON
+        json_path = os.path.join(OUTPUT_DIR, REVIEWS_OUTPUT_FILE)
+        save_reviews_to_json(reviews_data, json_path)
 
-        # 在当前评论项中查找目标类别元素
-        try:
-            eval_elem = target_item.find_element(By.CSS_SELECTOR, SELECTORS["target_category"])
-        except NoSuchElementException:
-            logger.warning("未在当前评论项中找到目标类别元素: {}", SELECTORS["target_category"])
-            return
+        # ============================================================================
+        # 阶段三：下载第10条评论下指定类别的图片（保持原有功能）
+        # ============================================================================
+        if len(review_items) > TARGET_REVIEW_INDEX:
+            target_item = review_items[TARGET_REVIEW_INDEX]
+            
+            driver.execute_script(
+                "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
+                target_item
+            )
+            time.sleep(1)
 
-        # 获取该元素下所有图片项
-        photo_items = eval_elem.find_elements(By.CSS_SELECTOR, SELECTORS["photo_item"])
-
-        if not photo_items:
-            logger.warning("未找到任何图片项")
-            return
-
-        logger.info("共找到 {} 张图片，开始解析URL...", len(photo_items))
-
-        # 收集所有图片URL
-        image_urls = []
-        for idx, photo in enumerate(photo_items, 1):
             try:
-                img = photo.find_element(By.TAG_NAME, "img")
-                src = img.get_attribute("src")
+                eval_elem = target_item.find_element(
+                    By.CSS_SELECTOR, SELECTORS["target_category"]
+                )
+            except NoSuchElementException:
+                logger.warning(
+                    "未在第{}条评论中找到目标类别元素: {}",
+                    TARGET_REVIEW_INDEX + 1,
+                    SELECTORS["target_category"]
+                )
+                return
 
-                # 部分页面使用懒加载，真实地址在 data-src
-                if not src:
-                    src = img.get_attribute("data-src")
+            photo_items = eval_elem.find_elements(
+                By.CSS_SELECTOR, SELECTORS["photo_item"]
+            )
 
-                if not src:
-                    logger.warning("第 {} 张图片缺少 src 属性，跳过", idx)
-                    continue
+            if photo_items:
+                logger.info(
+                    "第{}条评论下共找到 {} 张图片，开始下载...",
+                    TARGET_REVIEW_INDEX + 1,
+                    len(photo_items)
+                )
 
-                image_urls.append(src)
-            except Exception as e:
-                logger.error("处理第 {} 张图片时出错: {}", idx, e)
+                image_urls = []
+                for p_idx, photo in enumerate(photo_items, 1):
+                    try:
+                        img = photo.find_element(By.TAG_NAME, "img")
+                        src = img.get_attribute("src") or img.get_attribute("data-src")
+                        if src:
+                            image_urls.append(src)
+                        else:
+                            logger.warning("第 {} 张图片缺少 src 属性，跳过", p_idx)
+                    except Exception as e:
+                        logger.error("处理第 {} 张图片时出错: {}", p_idx, e)
 
-        # 批量下载图片
-        saved_count, failed_count = batch_download_images(image_urls, OUTPUT_DIR)
-        logger.success(
-            "任务完成，成功下载 {}/{} 张图片",
-            saved_count, len(image_urls)
-        )
+                saved_count, failed_count = batch_download_images(image_urls, OUTPUT_DIR)
+                logger.success(
+                    "图片下载完成，成功 {}/{} 张",
+                    saved_count, len(image_urls)
+                )
+            else:
+                logger.info("第{}条评论下未找到图片项", TARGET_REVIEW_INDEX + 1)
+        else:
+            logger.warning(
+                "评论总数({})不足目标索引({})，跳过图片下载",
+                len(review_items),
+                TARGET_REVIEW_INDEX + 1
+            )
 
     except TimeoutException as e:
         logger.error("等待超时: {}", e)

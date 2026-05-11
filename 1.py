@@ -54,6 +54,23 @@ TARGET_REVIEW_INDEX = 9  # 第10个评论项，索引从0开始
 MAX_REVIEWS_TO_SCRAPE = 10  # 爬取评论数量上限
 
 # ============================================================================
+# 翻页配置
+# ============================================================================
+# 爬取的目标页码范围（从第5页到第6页，每页前10条）
+TARGET_PAGE_START = 5  # 起始页码
+TARGET_PAGE_END = 6  # 结束页码
+MAX_REVIEWS_PER_PAGE = 10  # 每页爬取评论数
+
+# 图片下载配置
+DOWNLOAD_IMAGES = True  # 是否下载图片
+IMAGE_DOWNLOAD_REVIEW_INDEX = 10  # 只下载第N条评论的图片（0=全部）
+# ============================================================================
+# 爬取的目标页码范围（从第5页到第6页，每页前10条）
+TARGET_PAGE_START = 5  # 起始页码
+TARGET_PAGE_END = 6  # 结束页码
+MAX_REVIEWS_PER_PAGE = 10  # 每页爬取评论数
+
+# ============================================================================
 # 浏览器启动参数配置
 # ============================================================================
 EDGE_OPTIONS_ARGS = [
@@ -109,6 +126,24 @@ SELECTORS = {
         "//a[contains(text(), '加载更多')]",
         "//button[contains(text(), '查看更多')]",
         "//span[contains(text(), '展开更多')]/parent::*",
+    ],
+    # 分页器按钮选择器（XPath格式，{page} 会被替换为实际页码）
+    "page_button_xpath": [
+        "//ul[contains(@class, 'pagination')]//a[contains(text(), '{page}')]",
+        "//li[contains(@class, 'pagination')]//a[contains(text(), '{page}')]",
+        "//ul[contains(@class, 'pagination')]//li[contains(@class, '{page}')]//a",
+        "//div[contains(@class, 'pagination')]//a[contains(text(), '{page}')]",
+        "//li[contains(@class, 'ant-pagination-item')]//a[text()='{page}']",
+        "//li[contains(@class, 'number')]//a[text()='{page}']",
+        "//a[contains(@class, 'page') and text()='{page}']",
+        "//span[contains(@class, 'page') and text()='{page}']",
+    ],
+    # 下一页按钮选择器（翻页备选方案）
+    "next_page_button_xpath": [
+        "//a[contains(@class, 'next')]",
+        "//a[contains(text(), '下一页')]",
+        "//li[contains(@class, 'next')]//a",
+        "//button[contains(@class, 'next')]",
     ],
     "target_category": "[class*='ct-review-evaluation-mai']",
     "photo_item": ".ct-review-photo-item",
@@ -514,6 +549,127 @@ def ensure_reviews_loaded(driver, min_count: int) -> list:
     )
 
 
+def wait_for_reviews_reload(driver, timeout: int = 15) -> list:
+    """
+    等待评论区重新渲染，获取当前页的评论元素列表
+    
+    在翻页后调用，等待 review_item 元素刷新到 DOM 中。
+    通过检测评论项数量的变化来判断页面是否已切换。
+    
+    Args:
+        driver (webdriver.Edge): 浏览器驱动实例
+        timeout (int): 最大等待时间（秒）
+        
+    Returns:
+        list: 当前页的评论元素列表
+    """
+    time.sleep(2)  # 等待翻页动画和DOM更新
+    
+    wait = WebDriverWait(driver, timeout)
+    container = wait.until(
+        EC.presence_of_element_located((By.CSS_SELECTOR, SELECTORS["review_container"]))
+    )
+    time.sleep(1)  # 等待评论项完全渲染
+    review_items = container.find_elements(By.CSS_SELECTOR, SELECTORS["review_item"])
+    logger.info("当前页加载了 {} 条评论", len(review_items))
+    return review_items
+
+
+def get_current_page(driver) -> int:
+    """
+    获取当前分页器激活的页码
+    
+    Args:
+        driver (webdriver.Edge): 浏览器驱动实例
+        
+    Returns:
+        int: 当前页码，获取失败返回 None
+    """
+    current_page_selectors = [
+        "[class*='pagination'][class*='active'] a",
+        "[class*='ant-pagination-item-active']",
+        "li[class*='active'][class*='page'] a",
+        "[class*='active'][class*='number']",
+    ]
+    
+    for selector in current_page_selectors:
+        try:
+            elem = driver.find_element(By.CSS_SELECTOR, selector)
+            text = elem.text.strip()
+            if text:
+                page_num = int(text)
+                logger.debug("检测到当前页码: {}", page_num)
+                return page_num
+        except (NoSuchElementException, ValueError):
+            continue
+    
+    return None
+
+
+def click_page_button(driver, target_page: int) -> bool:
+    """
+    点击分页器中的指定页码按钮，翻页到目标页
+    
+    优先使用直接页码点击，若找不到页码按钮则尝试连续点击"下一页"。
+    支持多套 XPath 选择器，适配不同版本的页面结构。
+    
+    Args:
+        driver (webdriver.Edge): 浏览器驱动实例
+        target_page (int): 目标页码
+        
+    Returns:
+        bool: 是否成功翻页
+    """
+    # 策略一：直接点击目标页码
+    for xpath_template in SELECTORS["page_button_xpath"]:
+        xpath = xpath_template.format(page=target_page)
+        try:
+            btn = driver.find_element(By.XPATH, xpath)
+            if btn.is_displayed():
+                driver.execute_script("arguments[0].click();", btn)
+                logger.info("直接点击第 {} 页按钮成功", target_page)
+                return True
+        except NoSuchElementException:
+            continue
+    
+    # 策略二：连续点击"下一页"按钮逐页翻到目标页
+    logger.warning("未找到第 {} 页按钮，尝试连续点击'下一页'翻页...", target_page)
+    
+    # 先尝试获取当前页码
+    current_page = get_current_page(driver)
+    if current_page:
+        clicks_needed = target_page - current_page
+    else:
+        # 无法获取当前页码，默认从第1页开始计算点击次数
+        clicks_needed = target_page - 1
+    
+    if clicks_needed <= 0:
+        logger.info("当前已在第{}页或更晚页", target_page)
+        return True
+        
+    logger.info("当前在第{}页，需要点击{}次'下一页'", current_page or 1, clicks_needed)
+    
+    for _ in range(clicks_needed):
+        clicked = False
+        for xpath in SELECTORS["next_page_button_xpath"]:
+            try:
+                btn = driver.find_element(By.XPATH, xpath)
+                if btn.is_displayed() and btn.is_enabled():
+                    driver.execute_script("arguments[0].click();", btn)
+                    logger.info("点击'下一页'按钮")
+                    time.sleep(2)
+                    clicked = True
+                    break
+            except NoSuchElementException:
+                continue
+        
+        if not clicked:
+            logger.warning("未找到可用的'下一页'按钮")
+            return False
+    
+    return True
+
+
 # ============================================================================
 # 图片下载
 # ============================================================================
@@ -557,6 +713,66 @@ def download_image(url: str, output_dir: str, index: int) -> bool:
             return False
 
         logger.success("已保存: {}", filename)
+        return True
+
+    except Timeout:
+        logger.error("下载超时: {}", url)
+    except ConnectionError:
+        logger.error("连接失败，可能被封锁: {}", url)
+    except requests.HTTPError as e:
+        logger.error("HTTP错误 [{}]: {}", e.response.status_code, url)
+    except PermissionError:
+        logger.error("权限不足，无法写入: {}", filepath)
+    except Exception as e:
+        logger.error("下载失败 [{}]: {} - {}", type(e).__name__, url, e)
+
+    return False
+
+
+def download_single_image(url: str, output_dir: str, page: int, 
+                          review_index: int, image_index: int) -> bool:
+    """
+    下载单张图片（支持页码和评论序号命名）
+
+    Args:
+        url (str): 图片网络地址
+        output_dir (str): 输出目录
+        page (int): 所属页码
+        review_index (int): 所属评论序号
+        image_index (int): 图片序号
+
+    Returns:
+        bool: 下载是否成功
+    """
+    img_hash = get_image_hash(url)
+    ext = os.path.splitext(url.split("?")[0])[1] or ".jpg"
+    filename = f"page{page}_review{review_index:02d}_img{image_index:02d}_{img_hash}{ext}"
+    filepath = os.path.join(output_dir, filename)
+
+    # 去重检查：如果文件已存在且有效，直接跳过
+    if os.path.exists(filepath) and is_valid_image(filepath):
+        logger.debug("文件已存在，跳过: {}", filename)
+        return True
+
+    try:
+        headers = {
+            "User-Agent": get_random_user_agent(),
+            "Referer": "https://vacations.ctrip.com/"
+        }
+        response = requests.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+
+        with open(filepath, "wb") as f:
+            f.write(response.content)
+
+        # 校验是否为真实图片
+        if not is_valid_image(filepath):
+            os.remove(filepath)
+            logger.warning("下载内容非有效图片，已删除: {}", filename)
+            return False
+
+        logger.success("[Page{}/Review{}] 已保存: {}", 
+                     page, review_index, filename)
         return True
 
     except Timeout:
@@ -620,8 +836,7 @@ def batch_download_images(image_urls: list, output_dir: str) -> tuple:
 # ============================================================================
 def main():
     """
-    主函数：抓取携程详情页评论数据（前10条）并保存为JSON，
-            同时支持下载第10条评论下指定类别的图片
+    主函数：翻页抓取携程详情页第5-6页评论数据（每页前10条）并保存为JSON
     """
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     os.makedirs("logs", exist_ok=True)
@@ -632,107 +847,127 @@ def main():
         logger.info("正在打开目标页面: {}", TARGET_URL)
         driver.get(TARGET_URL)
 
-        # ============================================================================
-        # 阶段一：加载评论区（至少加载前10条）
-        # ============================================================================
-        logger.info("正在等待评论区加载...")
-        review_items = ensure_reviews_loaded(driver, MAX_REVIEWS_TO_SCRAPE)
-        logger.info("评论加载完成，共找到 {} 条评论", len(review_items))
+        # ========================================================================
+        # 阶段一：等待评论区容器加载
+        # ========================================================================
+        logger.info("正在等待评论区容器加载...")
+        _ = ensure_reviews_loaded(driver, 1)
 
-        # ============================================================================
-        # 阶段二：解析前10条评论数据
-        # ============================================================================
-        reviews_data = []
-        scrape_limit = min(MAX_REVIEWS_TO_SCRAPE, len(review_items))
-        
-        logger.info("开始解析前 {} 条评论数据...", scrape_limit)
-        
-        for idx in range(scrape_limit):
-            item = review_items[idx]
-            
-            # 滚动到当前评论项，确保其内部元素已渲染
-            driver.execute_script(
-                "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
-                item
-            )
-            time.sleep(0.5)
-            
-            review_info = parse_review_item(item, index=idx + 1)
-            reviews_data.append(review_info)
-            
+        # ========================================================================
+        # 阶段二：翻页爬取第5-6页评论（每页前10条）
+        # ========================================================================
+        all_reviews = []
+        all_image_urls = []  # 收集所有图片URL
+
+        for page in range(TARGET_PAGE_START, TARGET_PAGE_END + 1):
+            logger.info("=" * 60)
+            logger.info("正在翻到第 {} 页...", page)
+
+            if not click_page_button(driver, page):
+                logger.error("无法翻到第 {} 页，终止后续翻页", page)
+                break
+
+            # 等待当前页评论加载
+            review_items = wait_for_reviews_reload(driver)
+
+            if not review_items:
+                logger.warning("第 {} 页没有找到评论", page)
+                continue
+
+            # 解析当前页前 N 条评论
+            scrape_limit = min(MAX_REVIEWS_PER_PAGE, len(review_items))
             logger.info(
-                "[评论 {}/{}] {} | 评分:{} | 图片:{} | 内容:{}...",
-                idx + 1,
-                scrape_limit,
-                review_info["user_name"] or "未知用户",
-                review_info["rating"] or "无",
-                len(review_info["image_urls"]),
-                review_info["content"][:30] if review_info["content"] else ""
+                "第 {} 页共 {} 条评论，解析前 {} 条",
+                page, len(review_items), scrape_limit
             )
 
-        # 保存评论数据为 JSON
-        json_path = os.path.join(OUTPUT_DIR, REVIEWS_OUTPUT_FILE)
-        save_reviews_to_json(reviews_data, json_path)
+            for idx in range(scrape_limit):
+                item = review_items[idx]
 
-        # ============================================================================
-        # 阶段三：下载第10条评论下指定类别的图片（保持原有功能）
-        # ============================================================================
-        if len(review_items) > TARGET_REVIEW_INDEX:
-            target_item = review_items[TARGET_REVIEW_INDEX]
-            
-            driver.execute_script(
-                "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
-                target_item
-            )
-            time.sleep(1)
-
-            try:
-                eval_elem = target_item.find_element(
-                    By.CSS_SELECTOR, SELECTORS["target_category"]
+                driver.execute_script(
+                    "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
+                    item
                 )
-            except NoSuchElementException:
-                logger.warning(
-                    "未在第{}条评论中找到目标类别元素: {}",
-                    TARGET_REVIEW_INDEX + 1,
-                    SELECTORS["target_category"]
-                )
-                return
+                time.sleep(0.5)
 
-            photo_items = eval_elem.find_elements(
-                By.CSS_SELECTOR, SELECTORS["photo_item"]
-            )
+                review_info = parse_review_item(item, index=idx + 1)
+                review_info["page"] = page  # 标记所属页码
+                all_reviews.append(review_info)
 
-            if photo_items:
+                # 收集图片URL（按配置过滤）
+                if DOWNLOAD_IMAGES:
+                    for img_idx, img_url in enumerate(review_info["image_urls"], 1):
+                        # 如果配置了特定评论索引，只收集该评论的图片
+                        if IMAGE_DOWNLOAD_REVIEW_INDEX > 0 and (idx + 1) != IMAGE_DOWNLOAD_REVIEW_INDEX:
+                            continue
+                        all_image_urls.append({
+                            "url": img_url,
+                            "page": page,
+                            "review_index": idx + 1,
+                            "image_index": img_idx,
+                            "filename": f"page{page}_review{idx+1:02d}_img{img_idx:02d}"
+                        })
+
                 logger.info(
-                    "第{}条评论下共找到 {} 张图片，开始下载...",
-                    TARGET_REVIEW_INDEX + 1,
-                    len(photo_items)
+                    "[第{}页 评论 {}/{}] {} | 评分:{} | 图片:{} | 内容:{}...",
+                    page,
+                    idx + 1,
+                    scrape_limit,
+                    review_info["user_name"] or "未知用户",
+                    review_info["rating"] or "无",
+                    len(review_info["image_urls"]),
+                    review_info["content"][:30] if review_info["content"] else ""
                 )
 
-                image_urls = []
-                for p_idx, photo in enumerate(photo_items, 1):
-                    try:
-                        img = photo.find_element(By.TAG_NAME, "img")
-                        src = img.get_attribute("src") or img.get_attribute("data-src")
-                        if src:
-                            image_urls.append(src)
-                        else:
-                            logger.warning("第 {} 张图片缺少 src 属性，跳过", p_idx)
-                    except Exception as e:
-                        logger.error("处理第 {} 张图片时出错: {}", p_idx, e)
+            # 翻页间隔随机延迟，降低反爬风险
+            delay = random.uniform(*DOWNLOAD_DELAY_RANGE)
+            logger.info("翻页间隔等待 {:.1f} 秒...", delay)
+            time.sleep(delay)
 
-                saved_count, failed_count = batch_download_images(image_urls, OUTPUT_DIR)
-                logger.success(
-                    "图片下载完成，成功 {}/{} 张",
-                    saved_count, len(image_urls)
-                )
-            else:
-                logger.info("第{}条评论下未找到图片项", TARGET_REVIEW_INDEX + 1)
-        else:
-            logger.warning(
-                "评论总数({})不足目标索引({})，跳过图片下载",
-                len(review_items),
-                TARGET_REVIEW_INDEX + 1
+        # ========================================================================
+        # 阶段三：保存所有评论数据为 JSON
+        # ========================================================================
+        json_path = os.path.join(OUTPUT_DIR, REVIEWS_OUTPUT_FILE)
+        save_reviews_to_json(all_reviews, json_path)
+        logger.success(
+            "评论数据已保存！共爬取第{}-{}页 {} 条评论",
+            TARGET_PAGE_START, TARGET_PAGE_END, len(all_reviews)
+        )
+
+        # ========================================================================
+        # 阶段四：批量下载所有图片
+        # ========================================================================
+        if all_image_urls:
+            logger.info("开始下载第{}-{}页 {} 张图片...", 
+                     TARGET_PAGE_START, TARGET_PAGE_END, len(all_image_urls))
+            
+            download_completed = 0
+            download_failed = 0
+            
+            for img_info in all_image_urls:
+                url = img_info["url"]
+                page = img_info["page"]
+                review_idx = img_info["review_index"]
+                img_idx = img_info["image_index"]
+                
+                # 下载图片
+                if download_single_image(
+                    url, OUTPUT_DIR, 
+                    page=page, 
+                    review_index=review_idx,
+                    image_index=img_idx
+                ):
+                    download_completed += 1
+                else:
+                    download_failed += 1
+                
+                # 下载间隔随机延迟，降低反爬风险
+                time.sleep(random.uniform(0.5, 1.5))
+            
+            logger.success(
+                "图片下载完成！成功 {}/{} 张（第{}-{}页）",
+                download_completed, len(all_image_urls),
+                TARGET_PAGE_START, TARGET_PAGE_END
             )
 
     except TimeoutException as e:
